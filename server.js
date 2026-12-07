@@ -1,0 +1,36 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const crypto = require('crypto');
+const path = require('path');
+const app = express(); const server = http.createServer(app); const io = new Server(server, { cors: { origin: '*' } });
+app.use(express.static(path.join(__dirname, 'public')));
+const rooms = new Map(); const WORDS = ['CHAIR','MUG','LAMP','BOX','PLANT','BIN','CONE','TV','CART','TOILET','FRIDGE','BOOK','BASKET','CLOCK'];
+const MAPS = ['Supermarket','Mansion','School','Neighborhood','Toy Store'];
+const now = () => Date.now(); const code = () => crypto.randomBytes(4).toString('hex').slice(0,6).toUpperCase();
+function safePlayer(p){ return {id:p.id,name:p.name,role:p.role,x:p.x,z:p.z,yaw:p.yaw,prop:p.prop,alive:p.alive,ready:p.ready,hp:p.hp,score:p.score}; }
+function emitRoom(r){ io.to(r.code).emit('state', {code:r.code,host:r.host,phase:r.phase,map:r.map,timeLeft:Math.max(0,Math.ceil((r.endsAt-now())/1000)),players:[...r.players.values()].map(safePlayer),hiders:[...r.players.values()].filter(p=>p.role==='Hider'&&p.alive).length,chat:r.chat.slice(-15)}); }
+function assignRoles(r){ const ps=[...r.players.values()]; const seekers=Math.min(Math.max(1,Math.floor(ps.length/6)+1),Math.max(1,ps.length-1)); const shuffled=[...ps].sort(()=>Math.random()-.5); shuffled.forEach((p,i)=>{p.role=i<seekers?'Seeker':'Hider';p.alive=true;p.hp=100;p.prop=p.role==='Hider'?'BOX':null;p.x=(Math.random()-.5)*14;p.z=(Math.random()-.5)*14;p.yaw=0;p.score=0;}); }
+function startRound(r){ if(r.players.size<2)return; assignRoles(r); r.phase='hide';r.endsAt=now()+20000;r.map=MAPS[Math.floor(Math.random()*MAPS.length)];emitRoom(r); clearInterval(r.tick);r.tick=setInterval(()=>{ if(!rooms.has(r.code)){clearInterval(r.tick);return;} if(r.phase==='hide'&&now()>=r.endsAt){r.phase='playing';r.endsAt=now()+300000;io.to(r.code).emit('notice','Seekers released! Find every hider.');} if(r.phase==='playing'){const alive=[...r.players.values()].filter(p=>p.role==='Hider'&&p.alive).length;if(alive===0){endRound(r,'Seekers');}else if(now()>=r.endsAt){endRound(r,'Hiders');}} if(r.phase==='intermission'&&now()>=r.endsAt){startRound(r);return;}emitRoom(r);},500); }
+function endRound(r,winner){r.phase='intermission';r.endsAt=now()+10000;io.to(r.code).emit('roundEnd',{winner,message:winner==='Hiders'?'At least one hider survived!':'Every hider was found!'});for(const p of r.players.values()){if(p.role===winner){p.score+=100;p.xp=(p.xp||0)+100;}else p.xp=(p.xp||0)+25;}emitRoom(r);}
+function createRoom(socket,name,isPublic=false){let c;do{c=code()}while(rooms.has(c));const r={code:c,host:socket.id,players:new Map(),phase:'lobby',map:MAPS[0],chat:[],public:isPublic,tick:null,endsAt:0};rooms.set(c,r);joinRoom(socket,r,name);return r;}
+function joinRoom(socket,r,name){if(r.players.size>=16||r.phase!=='lobby')return socket.emit('errorMsg','That room is full or already in a match.');socket.join(r.code);r.players.set(socket.id,{id:socket.id,name:String(name||'Player').slice(0,16),role:'',x:0,z:0,yaw:0,prop:null,alive:true,ready:false,hp:100,score:0,lastShot:0,cooldowns:{}});socket.data.room=r.code;socket.emit('joined',{code:r.code,host:r.host===socket.id});emitRoom(r);}
+io.on('connection',socket=>{
+ socket.on('createRoom',({name})=>createRoom(socket,name));
+ socket.on('quickPlay',({name})=>{let r=[...rooms.values()].find(x=>x.public&&x.phase==='lobby'&&x.players.size<16);if(!r)r=createRoom(socket,name,true);else joinRoom(socket,r,name);});
+ socket.on('joinRoom',({name,code:c})=>{const r=rooms.get(String(c||'').toUpperCase());if(!r)return socket.emit('errorMsg','Room code not found.');joinRoom(socket,r,name);});
+ socket.on('ready',v=>{const r=rooms.get(socket.data.room);if(!r)return;const p=r.players.get(socket.id);if(p)p.ready=!!v;emitRoom(r);});
+ socket.on('startGame',()=>{const r=rooms.get(socket.data.room);if(!r||r.host!==socket.id)return;if(r.players.size<2)return socket.emit('errorMsg','You need at least 2 real players.');startRound(r);});
+ socket.on('move',d=>{const r=rooms.get(socket.data.room);const p=r?.players.get(socket.id);if(!p||!p.alive||!['playing','hide'].includes(r.phase))return;const clamp=(n)=>Math.max(-24,Math.min(24,Number(n)||0));p.x=clamp(d.x);p.z=clamp(d.z);p.yaw=Number(d.yaw)||0;if(d.prop&&p.role==='Hider'&&r.phase==='hide')p.prop=WORDS.includes(d.prop)?d.prop:p.prop;io.to(r.code).volatile.emit('playerMove',{id:p.id,x:p.x,z:p.z,yaw:p.yaw,prop:p.prop});});
+ socket.on('transform',prop=>{const r=rooms.get(socket.data.room),p=r?.players.get(socket.id);if(!p||p.role!=='Hider'||!p.alive||!['hide','playing'].includes(r.phase))return;if(WORDS.includes(prop)){p.prop=prop;io.to(r.code).emit('transformed',{id:p.id,prop});}});
+ socket.on('action',({type,target})=>{const r=rooms.get(socket.data.room),p=r?.players.get(socket.id);if(!p||!p.alive||r.phase!=='playing')return;const cd=p.cooldowns[type]||0;if(now()<cd)return;const cooldowns={radar:12000,scanner:15000,flash:18000,speed:12000,decoy:20000,invisible:25000,freeze:12000,distraction:15000,dash:10000};p.cooldowns[type]=now()+(cooldowns[type]||15000);if(type==='shoot'&&p.role==='Seeker'){if(now()-(p.lastShot||0)<650)return;p.lastShot=now();const t=r.players.get(target);if(t&&t.role==='Hider'&&t.alive){const dist=Math.hypot(t.x-p.x,t.z-p.z);if(dist<12){t.alive=false;t.hp=0;p.score+=50;io.to(r.code).emit('eliminated',{id:t.id,by:p.name});}}else{p.hp=Math.max(0,p.hp-10);p.score-=5;if(p.hp===0){p.alive=false;io.to(r.code).emit('notice',p.name+' is out of health!');}}}
+ else if(type==='radar'&&p.role==='Seeker'){const near=[...r.players.values()].filter(t=>t.role==='Hider'&&t.alive&&Math.hypot(t.x-p.x,t.z-p.z)<15).map(t=>t.id);socket.emit('radarResult',near);}
+ else if(type==='scanner'&&p.role==='Seeker'){socket.emit('notice','Scanner pulse sent!');io.to(r.code).emit('scanPulse',{x:p.x,z:p.z,by:p.id});}
+ else if(type==='flash'&&p.role==='Seeker'){io.to(r.code).emit('flash',{x:p.x,z:p.z,by:p.id});}
+ else if(type==='speed'&&p.role==='Seeker'){socket.emit('effect',{type:'speed',duration:5000});}
+ else if(['decoy','invisible','freeze','distraction','dash'].includes(type)&&p.role==='Hider'){socket.emit('effect',{type,duration:type==='invisible'?3000:2500});if(type==='decoy')io.to(r.code).emit('decoy',{id:p.id,x:p.x+2,z:p.z+2,prop:p.prop});if(type==='distraction')io.to(r.code).emit('notice','A strange noise echoed somewhere nearby...');if(type==='dash'){p.x=Math.max(-24,Math.min(24,p.x+(Math.random()-.5)*9));p.z=Math.max(-24,Math.min(24,p.z+(Math.random()-.5)*9));socket.emit('dashTo',{x:p.x,z:p.z});}}
+ emitRoom(r);});
+ socket.on('chat',msg=>{const r=rooms.get(socket.data.room),p=r?.players.get(socket.id);if(!r||!p)return;const item={name:p.name,text:String(msg||'').slice(0,160)};r.chat.push(item);r.chat=r.chat.slice(-40);io.to(r.code).emit('chat',item);});
+ socket.on('disconnect',()=>{const c=socket.data.room,r=rooms.get(c);if(!r)return;r.players.delete(socket.id);if(r.host===socket.id){const next=r.players.keys().next().value;r.host=next||null;}if(r.players.size===0){clearInterval(r.tick);rooms.delete(c);}else{if(r.phase!=='lobby'&&r.players.size<2)endRound(r,'Hiders');emitRoom(r);}});
+});
+const PORT=process.env.PORT||3000;server.listen(PORT,()=>console.log(`Prop Hunt server listening on ${PORT}`));
